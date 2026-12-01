@@ -25,6 +25,7 @@ env:
   OCI_CLI_TENANCY: ocid1.tenancy.oc1..aaaaaaaamtkadoljp6e4uf4xu2ywqptxwehlbznb6bgpewzebrp5nrahinca
   OCI_CLI_USER: ocid1.user.oc1..aaaaaaaad6empbrlcdm23gt6nzb2ukaqdc6crdghlcpg54476uteipi2dura
   OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
+  SUPPRESS_LABEL_WARNING: "True"
   DURATA_MINUTI: "300"
 
 jobs:
