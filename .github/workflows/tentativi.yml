@@ -43,15 +43,29 @@ jobs:
           set -u
           if [ -z "$CHIAVE" ]; then echo "Manca il segreto OCI_PRIVATE_KEY"; echo "esito=errore" >> "$GITHUB_OUTPUT"; exit 1; fi
           KEY="$RUNNER_TEMP/oci-key.pem"
-          printf '%s\n' "$CHIAVE" > "$KEY"; chmod 600 "$KEY"
-          export OCI_CLI_KEY_FILE="$KEY"
-          export OCI_CLI_FINGERPRINT=$(openssl rsa -in "$KEY" -pubout -outform DER 2>/dev/null | openssl md5 -c | awk '{print $NF}')
+          # Tengo solo il blocco PEM (la chiave scaricata da Oracle ha una riga "OCI_API_KEY" in fondo)
+          printf '%s\n' "$CHIAVE" | tr -d '\r' | sed -n '/-----BEGIN/,/-----END/p' > "$KEY"; chmod 600 "$KEY"
+          IMPRONTA=$(openssl pkey -in "$KEY" -pubout -outform DER 2>/dev/null | openssl md5 -c | awk '{print $NF}')
+          if [ -z "$IMPRONTA" ] || [ "$IMPRONTA" = "d4:1d:8c:d9:8f:00:b2:04:e9:80:09:98:ec:f8:42:7e" ]; then
+            echo "La chiave nel segreto OCI_PRIVATE_KEY non e' leggibile"; echo "esito=errore" >> "$GITHUB_OUTPUT"; exit 1
+          fi
+          echo "Impronta della chiave: $IMPRONTA (deve coincidere con quella mostrata da Oracle)"
+          mkdir -p ~/.oci
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\nkey_file=%s\ntenancy=%s\nregion=%s\n' \
+            "$OCI_CLI_USER" "$IMPRONTA" "$KEY" "$OCI_CLI_TENANCY" "$OCI_CLI_REGION" > ~/.oci/config
+          chmod 600 ~/.oci/config
           OCIBIN=$(command -v oci)
           oci() { timeout 120 "$OCIBIN" --connection-timeout 20 --read-timeout 60 --max-retries 2 "$@"; }
           T="$OCI_CLI_TENANCY"
 
           echo "Controllo l'accesso a Oracle..."
-          NS=$(oci os ns get --query data --raw-output) || { echo "Accesso a Oracle non riuscito: chiave o utente errati"; echo "esito=errore" >> "$GITHUB_OUTPUT"; exit 1; }
+          NS=""
+          for i in 1 2 3 4 5; do
+            NS=$(oci os ns get --query data --raw-output 2>"$RUNNER_TEMP/acc.txt") && break
+            NS=""; echo "Accesso non ancora riuscito (prova $i/5), riprovo tra 60 s"; sleep 60
+          done
+          [ -n "$NS" ] || { cat "$RUNNER_TEMP/acc.txt"; echo "Accesso a Oracle non riuscito: chiave o utente errati"; echo "esito=errore" >> "$GITHUB_OUTPUT"; exit 1; }
+          echo "Accesso a Oracle riuscito"
 
           esiste() {
             n=$(oci compute instance list -c "$T" --display-name polypet --all --output json 2>/dev/null \
