@@ -99,8 +99,10 @@ jobs:
               MSG=$(grep -o '"message": "[^"]*' "$RUNNER_TEMP/errore.txt" | head -1 | cut -d'"' -f4)
               echo "$(date -u +%H:%M) tentativo $N $CFG: ${MSG:-errore senza messaggio}"
               case "$MSG" in
-                *"Too many requests"*|*TooManyRequests*) sleep 300 ;;
-                *) sleep 60 ;;
+                # Oracle limita le richieste: tra un tentativo e l'altro servono alcuni minuti,
+                # altrimenti il secondo viene sempre rifiutato con "Too many requests"
+                *"Too many requests"*|*TooManyRequests*) sleep 420 ;;
+                *) sleep 180 ;;
               esac
               # Un server creato nel frattempo (a mano o da un'altra esecuzione) ferma tutto
               if esiste; then echo "esito=gia" >> "$GITHUB_OUTPUT"; exit 0; fi
