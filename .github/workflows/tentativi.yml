@@ -1,0 +1,112 @@
+# Prova in continuo a creare il server gratuito Oracle (Milano, ARM Ampere A1).
+# - Ogni esecuzione riprova per ~5 ore (un tentativo ogni ~3 minuti), poi si rilancia da sola.
+# - Avvio di riserva ogni 30 minuti, nel caso la catena si interrompa.
+# - Quando il server esiste: apre una issue "Server Oracle creato" (mail al proprietario) e si disattiva.
+# Segreto richiesto: OCI_PRIVATE_KEY (chiave .pem dell'utente Oracle dedicato "polypet-tentativi").
+# L'impronta della chiave si calcola qui dalla chiave stessa.
+name: Tentativi server Oracle
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/30 * * * *"
+
+permissions:
+  contents: read
+  issues: write
+  actions: write
+
+concurrency:
+  group: tentativi-oracle
+  cancel-in-progress: false
+
+env:
+  OCI_CLI_REGION: eu-milan-1
+  OCI_CLI_TENANCY: ocid1.tenancy.oc1..aaaaaaaamtkadoljp6e4uf4xu2ywqptxwehlbznb6bgpewzebrp5nrahinca
+  OCI_CLI_USER: ocid1.user.oc1..aaaaaaaad6empbrlcdm23gt6nzb2ukaqdc6crdghlcpg54476uteipi2dura
+  OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
+  DURATA_MINUTI: "300"
+
+jobs:
+  prova:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - name: Installa il programma di Oracle
+        run: pipx install oci-cli >/dev/null 2>&1 || pip install --quiet --user oci-cli
+
+      - name: Tentativi
+        id: prova
+        env:
+          CHIAVE: ${{ secrets.OCI_PRIVATE_KEY }}
+        run: |
+          set -u
+          if [ -z "$CHIAVE" ]; then echo "Manca il segreto OCI_PRIVATE_KEY"; echo "esito=errore" >> "$GITHUB_OUTPUT"; exit 1; fi
+          KEY="$RUNNER_TEMP/oci-key.pem"
+          printf '%s\n' "$CHIAVE" > "$KEY"; chmod 600 "$KEY"
+          export OCI_CLI_KEY_FILE="$KEY"
+          export OCI_CLI_FINGERPRINT=$(openssl rsa -in "$KEY" -pubout -outform DER 2>/dev/null | openssl md5 -c | awk '{print $NF}')
+          OCIBIN=$(command -v oci)
+          oci() { timeout 120 "$OCIBIN" --connection-timeout 20 --read-timeout 60 --max-retries 2 "$@"; }
+          T="$OCI_CLI_TENANCY"
+
+          echo "Controllo l'accesso a Oracle..."
+          NS=$(oci os ns get --query data --raw-output) || { echo "Accesso a Oracle non riuscito: chiave o utente errati"; echo "esito=errore" >> "$GITHUB_OUTPUT"; exit 1; }
+
+          esiste() {
+            n=$(oci compute instance list -c "$T" --display-name polypet --all --output json 2>/dev/null \
+              | jq '[.data[]? | select(."lifecycle-state" != "TERMINATED" and ."lifecycle-state" != "TERMINATING")] | length')
+            [ "${n:-0}" != "0" ]
+          }
+          if esiste; then echo "Il server esiste gia'"; echo "esito=gia" >> "$GITHUB_OUTPUT"; exit 0; fi
+
+          SN=$(oci network subnet list -c "$T" --display-name polypet-subnet --query 'data[0].id' --raw-output)
+          AD=$(oci iam availability-domain list -c "$T" --query 'data[0].name' --raw-output)
+          IMG=$(oci compute image list -c "$T" --operating-system "Canonical Ubuntu" --operating-system-version "24.04" \
+                --shape VM.Standard.A1.Flex --sort-by TIMECREATED --sort-order DESC --query 'data[0].id' --raw-output)
+          oci os object get -ns "$NS" -bn polypet --name cloudshell-ssh.pub --file "$RUNNER_TEMP/ssh.pub" >/dev/null
+          for v in SN AD IMG; do [ -n "${!v}" ] && [ "${!v}" != "null" ] || { echo "Dato mancante: $v"; echo "esito=errore" >> "$GITHUB_OUTPUT"; exit 1; }; done
+
+          FINE=$(( $(date +%s) + DURATA_MINUTI * 60 ))
+          N=0
+          while [ "$(date +%s)" -lt "$FINE" ]; do
+            for CFG in '{"ocpus":4,"memoryInGBs":24}' '{"ocpus":2,"memoryInGBs":12}'; do
+              N=$((N+1))
+              if timeout 240 "$OCIBIN" --connection-timeout 20 --read-timeout 180 --max-retries 0 compute instance launch \
+                   -c "$T" --availability-domain "$AD" --shape VM.Standard.A1.Flex --shape-config "$CFG" \
+                   --image-id "$IMG" --subnet-id "$SN" --assign-public-ip true --display-name polypet \
+                   --boot-volume-size-in-gbs 100 --ssh-authorized-keys-file "$RUNNER_TEMP/ssh.pub" \
+                   > "$RUNNER_TEMP/risposta.json" 2> "$RUNNER_TEMP/errore.txt"; then
+                echo "$(date -u +%H:%M) tentativo $N: SERVER CREATO ($CFG)"
+                echo "esito=creato" >> "$GITHUB_OUTPUT"; echo "taglia=$CFG" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              MSG=$(grep -o '"message": "[^"]*' "$RUNNER_TEMP/errore.txt" | head -1 | cut -d'"' -f4)
+              echo "$(date -u +%H:%M) tentativo $N $CFG: ${MSG:-errore senza messaggio}"
+              case "$MSG" in
+                *"Too many requests"*|*TooManyRequests*) sleep 300 ;;
+                *) sleep 60 ;;
+              esac
+              # Un server creato nel frattempo (a mano o da un'altra esecuzione) ferma tutto
+              if esiste; then echo "esito=gia" >> "$GITHUB_OUTPUT"; exit 0; fi
+            done
+          done
+          echo "Tempo finito senza posto libero: mi rilancio"
+          echo "esito=continua" >> "$GITHUB_OUTPUT"
+
+      - name: Avvisa e ferma i tentativi
+        if: steps.prova.outputs.esito == 'creato' || steps.prova.outputs.esito == 'gia'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ steps.prova.outputs.esito }}" = "creato" ]; then
+            gh issue create -R "${{ github.repository }}" --title "Server Oracle creato" \
+              --body "Il server gratuito Oracle (Milano, taglia ${{ steps.prova.outputs.taglia }}) e' stato creato. Scrivi a Claude: \"server Oracle creato\" per installazione e trasloco del negozio."
+          fi
+          gh workflow disable "${{ github.workflow }}" -R "${{ github.repository }}"
+
+      - name: Rilancia
+        if: always() && steps.prova.outputs.esito == 'continua'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run "${{ github.workflow }}" -R "${{ github.repository }}" --ref "${{ github.ref_name }}"
